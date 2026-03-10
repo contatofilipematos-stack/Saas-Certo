@@ -11,6 +11,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const db = new Database("autolembre.db");
+db.pragma("foreign_keys = ON");
 
 // Initialize Database
 db.exec(`
@@ -102,7 +103,16 @@ db.exec(`
     FOREIGN KEY (workshop_id) REFERENCES workshops(id),
     FOREIGN KEY (user_id) REFERENCES users(id)
   );
+
+  -- Ensure at least one workshop exists
+  INSERT OR IGNORE INTO workshops (id, name, owner_name) VALUES (1, 'Oficina Padrão', 'Proprietário');
 `);
+
+try {
+  db.exec("ALTER TABLE reminders ADD COLUMN target_km INTEGER");
+} catch (e) {
+  // Column already exists
+}
 
 // Seed default maintenance types if empty
 const mtCount = db.prepare("SELECT COUNT(*) as count FROM maintenance_types").get() as { count: number };
@@ -169,19 +179,39 @@ async function startServer() {
   });
 
   app.get("/api/clients", (req, res) => {
-    const clients = db.prepare("SELECT * FROM clients WHERE workshop_id = 1").all();
-    res.json(clients);
+    try {
+      const clients = db.prepare("SELECT * FROM clients WHERE workshop_id = 1").all();
+      console.log(`Fetched ${clients.length} clients`);
+      res.json(clients);
+    } catch (error: any) {
+      console.error("Error fetching clients:", error);
+      res.status(500).json({ error: error.message });
+    }
   });
 
   app.post("/api/clients", (req, res) => {
-    const { name, phone, whatsapp, email, observations } = req.body;
-    const result = db.prepare("INSERT INTO clients (workshop_id, name, phone, whatsapp, email, observations) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(1, name, phone, whatsapp, email, observations);
-    
-    db.prepare("INSERT INTO system_logs (workshop_id, action, description) VALUES (?, ?, ?)")
-      .run(1, "cliente cadastrado", `Cliente ${name} foi cadastrado.`);
+    try {
+      console.log("Receiving new client request:", req.body);
+      const { name, phone, whatsapp, email, observations } = req.body;
+      
+      if (!name || !phone) {
+        console.log("Missing required fields: name or phone");
+        return res.status(400).json({ error: "Nome e telefone são obrigatórios" });
+      }
 
-    res.json({ id: result.lastInsertRowid });
+      const result = db.prepare("INSERT INTO clients (workshop_id, name, phone, whatsapp, email, observations) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(1, name, phone, whatsapp, email, observations);
+      
+      console.log("Client created with ID:", result.lastInsertRowid);
+
+      db.prepare("INSERT INTO system_logs (workshop_id, action, description) VALUES (?, ?, ?)")
+        .run(1, "cliente cadastrado", `Cliente ${name} foi cadastrado.`);
+
+      res.json({ id: result.lastInsertRowid });
+    } catch (error: any) {
+      console.error("Error creating client:", error);
+      res.status(500).json({ error: error.message });
+    }
   });
 
   app.get("/api/vehicles", (req, res) => {
@@ -195,14 +225,19 @@ async function startServer() {
   });
 
   app.post("/api/vehicles", (req, res) => {
-    const { client_id, brand, model, year, plate, current_km } = req.body;
-    const result = db.prepare("INSERT INTO vehicles (client_id, brand, model, year, plate, current_km) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(client_id, brand, model, year, plate, current_km);
-    
-    db.prepare("INSERT INTO system_logs (workshop_id, action, description) VALUES (?, ?, ?)")
-      .run(1, "veículo cadastrado", `Veículo ${brand} ${model} (${plate}) foi cadastrado.`);
+    try {
+      const { client_id, brand, model, year, plate, current_km } = req.body;
+      const result = db.prepare("INSERT INTO vehicles (client_id, brand, model, year, plate, current_km) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(client_id, brand, model, year, plate, current_km);
+      
+      db.prepare("INSERT INTO system_logs (workshop_id, action, description) VALUES (?, ?, ?)")
+        .run(1, "veículo cadastrado", `Veículo ${brand} ${model} (${plate}) foi cadastrado.`);
 
-    res.json({ id: result.lastInsertRowid });
+      res.json({ id: result.lastInsertRowid });
+    } catch (error: any) {
+      console.error("Error creating vehicle:", error);
+      res.status(500).json({ error: error.message });
+    }
   });
 
   app.get("/api/services", (req, res) => {
@@ -219,33 +254,38 @@ async function startServer() {
   });
 
   app.post("/api/services", (req, res) => {
-    const { vehicle_id, maintenance_type_id, km_at_service, value, observations } = req.body;
-    
-    const result = db.prepare("INSERT INTO services (vehicle_id, maintenance_type_id, km_at_service, value, observations) VALUES (?, ?, ?, ?, ?)")
-      .run(vehicle_id, maintenance_type_id, km_at_service, value, observations);
-    
-    const serviceId = result.lastInsertRowid;
+    try {
+      const { vehicle_id, maintenance_type_id, km_at_service, value, observations } = req.body;
+      
+      const result = db.prepare("INSERT INTO services (vehicle_id, maintenance_type_id, km_at_service, value, observations) VALUES (?, ?, ?, ?, ?)")
+        .run(vehicle_id, maintenance_type_id, km_at_service, value, observations);
+      
+      const serviceId = result.lastInsertRowid;
 
-    // Update vehicle KM
-    db.prepare("UPDATE vehicles SET current_km = ? WHERE id = ?").run(km_at_service, vehicle_id);
+      // Update vehicle KM
+      db.prepare("UPDATE vehicles SET current_km = ? WHERE id = ?").run(km_at_service, vehicle_id);
 
-    // Calculate next maintenance
-    const mt = db.prepare("SELECT * FROM maintenance_types WHERE id = ?").get(maintenance_type_id) as any;
-    const vehicle = db.prepare("SELECT v.*, c.id as client_id, c.name as client_name FROM vehicles v JOIN clients c ON v.client_id = c.id WHERE v.id = ?").get(vehicle_id) as any;
+      // Calculate next maintenance
+      const mt = db.prepare("SELECT * FROM maintenance_types WHERE id = ?").get(maintenance_type_id) as any;
+      const vehicle = db.prepare("SELECT v.*, c.id as client_id, c.name as client_name FROM vehicles v JOIN clients c ON v.client_id = c.id WHERE v.id = ?").get(vehicle_id) as any;
 
-    // Schedule reminder (e.g., 1 week before the interval months)
-    const scheduledDate = new Date();
-    scheduledDate.setMonth(scheduledDate.getMonth() + (mt.interval_months || 6));
-    // For simplicity, we schedule it exactly at the interval for now
-    
-    db.prepare("INSERT INTO reminders (service_id, client_id, vehicle_id, scheduled_date, message_content) VALUES (?, ?, ?, ?, ?)")
-      .run(serviceId, vehicle.client_id, vehicle_id, scheduledDate.toISOString(), 
-        `Olá ${vehicle.client_name}! Já faz algum tempo desde a sua última ${mt.name} no seu ${vehicle.brand} ${vehicle.model}. Recomendamos fazer a manutenção preventiva. Agende agora!`);
+      // Schedule reminder (e.g., 1 week before the interval months)
+      const scheduledDate = new Date();
+      scheduledDate.setMonth(scheduledDate.getMonth() + (mt.interval_months || 6));
+      // For simplicity, we schedule it exactly at the interval for now
+      
+      db.prepare("INSERT INTO reminders (service_id, client_id, vehicle_id, scheduled_date, message_content) VALUES (?, ?, ?, ?, ?)")
+        .run(serviceId, vehicle.client_id, vehicle_id, scheduledDate.toISOString(), 
+          `Olá ${vehicle.client_name}! Já faz algum tempo desde a sua última ${mt.name} no seu ${vehicle.brand} ${vehicle.model}. Recomendamos fazer a manutenção preventiva. Agende agora!`);
 
-    db.prepare("INSERT INTO system_logs (workshop_id, action, description) VALUES (?, ?, ?)")
-      .run(1, "serviço registrado", `Serviço ${mt.name} registrado para o veículo ${vehicle.plate}.`);
+      db.prepare("INSERT INTO system_logs (workshop_id, action, description) VALUES (?, ?, ?)")
+        .run(1, "serviço registrado", `Serviço ${mt.name} registrado para o veículo ${vehicle.plate}.`);
 
-    res.json({ id: serviceId });
+      res.json({ id: serviceId });
+    } catch (error: any) {
+      console.error("Error creating service:", error);
+      res.status(500).json({ error: error.message });
+    }
   });
 
   app.get("/api/revenue", (req, res) => {
@@ -271,6 +311,44 @@ async function startServer() {
     `).all();
 
     res.json({ ...revenue, byType });
+  });
+
+  app.get("/api/reminders", (req, res) => {
+    const reminders = db.prepare(`
+      SELECT 
+        r.*, 
+        c.name as client_name, 
+        c.phone as client_phone,
+        c.whatsapp as client_whatsapp,
+        v.brand as vehicle_brand, 
+        v.model as vehicle_model,
+        COALESCE(mt.name, r.message_content) as service_name,
+        COALESCE((s.km_at_service + mt.interval_km), r.target_km) as target_km
+      FROM reminders r
+      JOIN clients c ON r.client_id = c.id
+      JOIN vehicles v ON r.vehicle_id = v.id
+      LEFT JOIN services s ON r.service_id = s.id
+      LEFT JOIN maintenance_types mt ON s.maintenance_type_id = mt.id
+      WHERE r.status = 'pending'
+      ORDER BY r.scheduled_date ASC
+    `).all();
+    res.json(reminders);
+  });
+
+  app.post("/api/reminders", (req, res) => {
+    try {
+      const { client_id, vehicle_id, scheduled_date, message_content, target_km } = req.body;
+      const result = db.prepare("INSERT INTO reminders (client_id, vehicle_id, scheduled_date, message_content, target_km) VALUES (?, ?, ?, ?, ?)")
+        .run(client_id, vehicle_id, scheduled_date, message_content, target_km);
+      
+      db.prepare("INSERT INTO system_logs (workshop_id, action, description) VALUES (?, ?, ?)")
+        .run(1, "lembrete manual", `Lembrete manual criado para o cliente ID ${client_id}.`);
+
+      res.json({ id: result.lastInsertRowid });
+    } catch (error: any) {
+      console.error("Error creating reminder:", error);
+      res.status(500).json({ error: error.message });
+    }
   });
 
   // Vite middleware for development
